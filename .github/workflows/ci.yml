@@ -80,6 +80,9 @@ jobs:
     name: Test (macOS)
     needs: guard
     if: needs.guard.outputs.skip != 'true'
+    # Pinned to macos-15 (never macos-latest); bump when GitHub announces retirement.
+    # Runs both release target builds here so each CI / merge_group run needs only one
+    # macOS runner instead of three competing for arm64 capacity.
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7.0.1
@@ -108,53 +111,40 @@ jobs:
       - name: unit tests
         run: cargo test --all-targets
 
-      - name: build release (host)
-        run: cargo build --release --jobs "$(sysctl -n hw.logicalcpu)"
+      - name: build release (aarch64-apple-darwin)
+        run: cargo build --release --target aarch64-apple-darwin --jobs "$(sysctl -n hw.logicalcpu)"
+
+      - name: build release (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin --jobs "$(sysctl -n hw.logicalcpu)"
 
       - name: validate driver bundle
         run: make validate-driver-bundle
 
   build-release-aarch64:
     name: Build release (aarch64-apple-darwin)
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
-    runs-on: macos-15
+    needs: [guard, test-macos]
+    if: always() && needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 1
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: install Rust toolchain
+      - name: verify consolidated macOS release build
         run: |
-          rustup toolchain install stable \
-            --profile minimal \
-            --target aarch64-apple-darwin
-          rustup default stable
-
-      - name: build release
-        run: cargo build --release --target aarch64-apple-darwin --jobs "$(sysctl -n hw.logicalcpu)"
+          if [[ "${{ needs.test-macos.result }}" != "success" ]]; then
+            echo "Test (macOS) did not succeed (result=${{ needs.test-macos.result }})" >&2
+            exit 1
+          fi
 
   build-release-x86_64:
     name: Build release (x86_64-apple-darwin)
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
-    runs-on: macos-15
+    needs: [guard, test-macos]
+    if: always() && needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 1
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: install Rust toolchain
+      - name: verify consolidated macOS release build
         run: |
-          rustup toolchain install stable \
-            --profile minimal \
-            --target x86_64-apple-darwin
-          rustup default stable
-
-      - name: build release
-        run: cargo build --release --target x86_64-apple-darwin --jobs "$(sysctl -n hw.logicalcpu)"
+          if [[ "${{ needs.test-macos.result }}" != "success" ]]; then
+            echo "Test (macOS) did not succeed (result=${{ needs.test-macos.result }})" >&2
+            exit 1
+          fi
   secret-scan:
     name: Secret Scan
     needs: guard
