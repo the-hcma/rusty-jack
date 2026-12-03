@@ -208,5 +208,4 @@ GH_TOKEN="$(gh auth token)" gh api repos/the-hcma/homebrew-tap --jq .full_name
 
 - Release Please PRs are the content review gate.
 - Publishing requires your explicit local action with `gh auth` credentials.
-- Dependabot auto-merge skips PRs labeled `release-please`.
 - Do **not** add `merge-it` to Release Please PRs; merge via `make do-release` or manually on GitHub after review.
