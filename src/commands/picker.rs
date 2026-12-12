@@ -150,7 +150,12 @@ fn picker_notes(
     let mut notes = config
         .map(|config| crate::scalar_webapi_device::picker_power_notes(config, devices))
         .unwrap_or_default();
-    for (uid, note) in native_driver_picker_notes(devices, native_driver_installed) {
+    // Only ask when the driver is missing: the check runs `codesign` when the offer env var is
+    // unset, and an installed driver never needs it.
+    let install_offered = !native_driver_installed
+        && crate::hdmi_displayport_volume_control::native_driver_user_install_offered();
+    for (uid, note) in native_driver_picker_notes(devices, native_driver_installed, install_offered)
+    {
         append_or_merge_picker_note(&mut notes, uid, note);
     }
     notes
@@ -170,17 +175,17 @@ fn append_or_merge_picker_note(notes: &mut Vec<(String, String)>, uid: String, n
 fn native_driver_picker_notes(
     devices: &[OutputDevice],
     native_driver_installed: bool,
+    install_offered: bool,
 ) -> Vec<(String, String)> {
     if native_driver_installed {
         return Vec::new();
     }
 
-    let note: String =
-        if crate::hdmi_displayport_volume_control::native_driver_user_install_offered() {
-            "native driver recommended for volume keys".into()
-        } else {
-            "use eqMac for HDMI/DisplayPort volume keys".into()
-        };
+    let note: String = if install_offered {
+        "native driver recommended for volume keys".into()
+    } else {
+        "use eqMac for HDMI/DisplayPort volume keys".into()
+    };
 
     devices
         .iter()
@@ -421,13 +426,13 @@ mod tests {
         ];
 
         assert_eq!(
-            native_driver_picker_notes(&devices, false),
+            native_driver_picker_notes(&devices, false, false),
             vec![(
                 "hdmi".into(),
                 "use eqMac for HDMI/DisplayPort volume keys".into()
             )]
         );
-        assert!(native_driver_picker_notes(&devices, true).is_empty());
+        assert!(native_driver_picker_notes(&devices, true, false).is_empty());
     }
 
     #[test]
@@ -439,15 +444,13 @@ mod tests {
             ..device("hdmi", "HDMI", false)
         }];
 
-        std::env::set_var("RUSTY_JACK_OFFER_NATIVE_DRIVER", "1");
         assert_eq!(
-            native_driver_picker_notes(&devices, false),
+            native_driver_picker_notes(&devices, false, true),
             vec![(
                 "hdmi".into(),
                 "native driver recommended for volume keys".into()
             )]
         );
-        std::env::remove_var("RUSTY_JACK_OFFER_NATIVE_DRIVER");
     }
 
     #[test]
