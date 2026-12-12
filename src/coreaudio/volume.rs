@@ -111,6 +111,12 @@ pub fn default_output_is_virtual_router() -> bool {
     uid.contains("EQM") || uid.to_ascii_lowercase().contains("eqmac")
 }
 
+/// UID of the HAL default output device, for diagnostics.
+#[must_use]
+pub fn default_output_uid() -> Option<String> {
+    device_uid(default_output_device_id()?).ok()
+}
+
 /// System output volume via AppleScript (0–100).
 pub fn system_output_volume_percent() -> Option<u8> {
     let script = "output volume of (get volume settings)";

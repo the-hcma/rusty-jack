@@ -26,6 +26,11 @@ pub const EQMAC_RESTART_WINDOW: Duration = Duration::from_secs(3600);
 /// A restart tears down eqMac's virtual device and can be audible, so a persistent
 /// "virtual default missing" condition must not restart it forever.
 pub const EQMAC_RESTART_MAX_PER_WINDOW: usize = 3;
+/// How long a missing virtual default must persist before eqMac is restarted.
+///
+/// Display wake and DisplayPort renegotiation briefly drop the output; restarting eqMac
+/// during that window is unnecessary and audible.
+const EQMAC_STALE_SETTLE: Duration = Duration::from_secs(3);
 const EQMAC_STARTUP_WAIT: Duration = Duration::from_millis(1500);
 const EQMAC_STARTUP_POLL: Duration = Duration::from_millis(100);
 const EQMAC_DRIVER_BACKUP_DIR_NAME: &str = "driver-backups";
@@ -288,6 +293,8 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
                 || eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()),
                 eqmac_restart_cooldown_elapsed,
                 eqmac_restart_budget_exhausted,
+                // The virtual default often returns on its own once the display settles.
+                || wait_for_eqmac_virtual_default(EQMAC_STALE_SETTLE),
                 restart_counted_against_budget,
             )
         });
@@ -335,16 +342,26 @@ pub fn restart_eqmac_for_target(
 
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
 ///
-/// Checks run in order: healthy again (another process recovered), cooldown, restart
+/// Checks run in order: healthy again (another process recovered), cooldown, a settle wait
+/// for the virtual default to return on its own (display wake and DisplayPort renegotiation
+/// briefly drop it, and restarting then is unnecessary and audible), then the restart
 /// budget. The system queries are injected so every branch is unit-testable.
 fn recover_stale_eqmac(
     is_healthy: impl Fn() -> bool,
     cooldown_elapsed: impl Fn() -> bool,
     budget_exhausted: impl Fn() -> bool,
+    settles_on_its_own: impl Fn() -> bool,
     restart: impl FnOnce() -> Result<EqMacEnsureResult, RustyJackError>,
 ) -> Result<EqMacEnsureResult, RustyJackError> {
     // Another process may have recovered while we waited for the lock.
     if is_healthy() || !cooldown_elapsed() {
+        return Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::AlreadyRunning,
+        });
+    }
+    // Settle first: a brief drop must neither restart eqMac nor report the budget as the
+    // reason no restart happened.
+    if settles_on_its_own() {
         return Ok(EqMacEnsureResult {
             action: EqMacEnsureAction::AlreadyRunning,
         });
@@ -584,7 +601,38 @@ fn restart_counted_against_budget() -> Result<EqMacEnsureResult, RustyJackError>
     restart_eqmac_app()
 }
 
+/// UID of the CoreAudio default output, or `unknown` when it cannot be read.
+fn default_output_uid_for_log() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        crate::coreaudio::volume::default_output_uid().unwrap_or_else(|| "unknown".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "unknown".into()
+    }
+}
+
+/// Why a restart is about to happen, so a restart loop can be diagnosed from the log.
+fn restart_diagnostics(running: bool, history: &[u64], now: u64) -> String {
+    format!(
+        "eqMac restart: running={running} default_output_uid={} restarts_last_hour={}",
+        default_output_uid_for_log(),
+        restarts_within_window(history, now, EQMAC_RESTART_WINDOW).len()
+    )
+}
+
 fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
+    // Default target (this module), not "daemon": the default `rusty_jack=info` filter drops
+    // the `daemon` target, which would hide these lines from foreground and `apply` runs.
+    tracing::info!(
+        "[eqmac] {}",
+        restart_diagnostics(
+            eqmac_is_running(),
+            &read_eqmac_restart_history(),
+            now_unix_secs()
+        )
+    );
     if eqmac_is_running() {
         quit_eqmac_app();
         let _ = wait_for_eqmac_shutdown(EQMAC_STARTUP_WAIT);
@@ -962,18 +1010,29 @@ mod tests {
         })
     }
 
-    fn recover_action(healthy: bool, cooled_down: bool, exhausted: bool) -> EqMacEnsureAction {
+    fn recover_action(
+        healthy: bool,
+        cooled_down: bool,
+        exhausted: bool,
+        settles: bool,
+    ) -> EqMacEnsureAction {
         with_state_dir(|| {
-            recover_stale_eqmac(|| healthy, || cooled_down, || exhausted, restart_ok)
-                .unwrap()
-                .action
+            recover_stale_eqmac(
+                || healthy,
+                || cooled_down,
+                || exhausted,
+                || settles,
+                restart_ok,
+            )
+            .unwrap()
+            .action
         })
     }
 
     #[test]
     fn test_recover_stale_restarts_when_stale_cooled_down_and_in_budget() {
         assert_eq!(
-            recover_action(false, true, false),
+            recover_action(false, true, false, false),
             EqMacEnsureAction::Restarted
         );
     }
@@ -981,11 +1040,28 @@ mod tests {
     #[test]
     fn test_recover_stale_skips_when_already_healthy_or_cooling_down() {
         assert_eq!(
-            recover_action(true, true, false),
+            recover_action(true, true, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
         assert_eq!(
-            recover_action(false, false, false),
+            recover_action(false, false, false, false),
+            EqMacEnsureAction::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_skips_restart_when_the_virtual_default_settles_on_its_own() {
+        assert_eq!(
+            recover_action(false, true, false, true),
+            EqMacEnsureAction::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_settling_wins_over_an_exhausted_budget() {
+        // A brief drop with the budget used up must not log a suppression warning.
+        assert_eq!(
+            recover_action(false, true, true, true),
             EqMacEnsureAction::AlreadyRunning
         );
     }
@@ -993,7 +1069,7 @@ mod tests {
     #[test]
     fn test_recover_stale_suppresses_restart_when_budget_exhausted() {
         assert_eq!(
-            recover_action(false, true, true),
+            recover_action(false, true, true, false),
             EqMacEnsureAction::RestartSuppressed
         );
     }
@@ -1005,10 +1081,21 @@ mod tests {
                 || false,
                 || true,
                 || true,
+                || false,
                 || panic!("restart must not run when the budget is exhausted"),
             )
         });
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_restart_diagnostics_report_state_and_recent_restarts() {
+        let now = 100_000;
+        let history = [now - 10, now - EQMAC_RESTART_WINDOW.as_secs() - 5];
+        let line = restart_diagnostics(true, &history, now);
+        assert!(line.contains("running=true"), "{line}");
+        assert!(line.contains("default_output_uid="), "{line}");
+        assert!(line.contains("restarts_last_hour=1"), "{line}");
     }
 
     fn with_state_dir<T>(f: impl FnOnce() -> T) -> T {
