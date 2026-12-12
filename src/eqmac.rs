@@ -385,13 +385,14 @@ fn now_unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// This process's own copy of the stale episode: `(first_seen_ms, last_seen_ms, file_ok)`.
+/// This process's own copy of the stale episode: `(first_seen_ms, last_seen_ms, file_ok, had_file)`.
 ///
 /// It is only a fallback for a marker that cannot be stored (for example a state directory
 /// that no longer accepts new files), so the daemon still reports a persistent stale state.
-/// When the last write succeeded and the file is now gone, another process cleared it
-/// because eqMac was healthy, and this copy is ignored.
-type StaleMemory = Option<(u64, u64, bool)>;
+/// When the last write succeeded, or the marker was published when the write failed, and the
+/// file is now gone, another process cleared it because eqMac was healthy, and this copy is
+/// ignored.
+type StaleMemory = Option<(u64, u64, bool, bool)>;
 
 static STALE_EPISODE_IN_MEMORY: std::sync::Mutex<StaleMemory> = std::sync::Mutex::new(None);
 
@@ -409,12 +410,16 @@ fn stale_persisted() -> bool {
 
 fn stale_persisted_at(path: &Path, in_memory: &std::sync::Mutex<StaleMemory>, now_ms: u64) -> bool {
     let mut memory = in_memory.lock().unwrap_or_else(|e| e.into_inner());
+    let file = read_stale_marker(path)
+        // A marker from the future (clock moved back) or with since > last is invalid: drop it
+        // so it cannot beat the in-memory copy.
+        .filter(|&(since, last)| since <= last && last <= now_ms);
     let fallback = memory
-        .filter(|(_, _, file_ok)| !file_ok)
-        .map(|(since, last, _)| (since, last));
+        .filter(|&(_, _, file_ok, had_file)| !file_ok && (file.is_some() || !had_file))
+        .map(|(since, last, _, _)| (since, last));
     // A marker that is readable but no longer writable stays frozen, so when the last write
     // failed the newer of the two wins; the file alone would age out and restart the episode.
-    let previous = match (read_stale_marker(path), fallback) {
+    let previous = match (file, fallback) {
         (Some(file), Some(mine)) => Some(if mine.1 >= file.1 { mine } else { file }),
         (file, mine) => file.or(mine),
     };
@@ -422,8 +427,9 @@ fn stale_persisted_at(path: &Path, in_memory: &std::sync::Mutex<StaleMemory>, no
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let had_file = file.is_some();
     let file_ok = std::fs::write(path, format!("{} {}\n", marker.0, marker.1)).is_ok();
-    *memory = Some((marker.0, marker.1, file_ok));
+    *memory = Some((marker.0, marker.1, file_ok, had_file));
     persisted
 }
 
@@ -1351,6 +1357,47 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             // A new drop is a new episode: the in-memory copy of the old one is ignored.
             assert!(!stale_persisted_at(&path, &memory, 1_000_000 + settle));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_marker_deleted_after_a_failed_write_ends_the_in_memory_episode() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            let now = 100_000_000;
+            std::fs::write(&path, format!("{} {}\n", now - 10, now - 10)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return; // privileged user: the permission bits do not block writes here
+            }
+            let memory = std::sync::Mutex::new(None);
+            assert!(!stale_persisted_at(&path, &memory, now));
+            // Another process saw eqMac healthy and deleted the read-only marker.
+            std::fs::remove_file(&path).unwrap();
+            assert!(!stale_persisted_at(&path, &memory, now + settle));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_future_dated_unwritable_marker_does_not_beat_the_in_memory_episode() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            let now = 100_000_000;
+            // The clock moved back after this marker was written.
+            std::fs::write(&path, format!("{} {}\n", now + 5_000, now + 5_000)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return; // privileged user: the permission bits do not block writes here
+            }
+            let memory = std::sync::Mutex::new(None);
+            assert!(!stale_persisted_at(&path, &memory, now));
+            assert!(stale_persisted_at(&path, &memory, now + settle));
         });
     }
 
