@@ -284,6 +284,7 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
 
     if eqmac_is_running() {
         if eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()) {
+            forget_stale();
             return Ok(EqMacEnsureResult {
                 action: EqMacEnsureAction::AlreadyRunning,
             });
@@ -295,6 +296,8 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
                 eqmac_restart_budget_exhausted,
                 // The virtual default often returns on its own once the display settles.
                 || wait_for_eqmac_virtual_default(EQMAC_STALE_SETTLE),
+                stale_persisted,
+                forget_stale,
                 restart_counted_against_budget,
             )
         });
@@ -340,35 +343,115 @@ pub fn restart_eqmac_for_target(
     with_eqmac_restart_lock(|_lock| restart_eqmac_app())
 }
 
+/// A gap this long between stale observations ends the episode, so a later drop starts a new
+/// settle window instead of reporting at once. A healthy observation already clears the marker;
+/// this only covers an observer that died mid-episode and clock corrections, so it is far
+/// longer than any sensible `poll_interval_ms` (a shorter gap would mean "never report" for a
+/// slow poll interval).
+const EQMAC_STALE_EPISODE_GAP: Duration = Duration::from_secs(600);
+const EQMAC_STALE_SINCE_FILE_NAME: &str = "eqmac-stale-since";
+
+fn eqmac_stale_since_path() -> Option<PathBuf> {
+    eqmac_state_dir().map(|dir| dir.join(EQMAC_STALE_SINCE_FILE_NAME))
+}
+
+/// `(first_seen_ms, last_seen_ms)` of the current stale episode, when one is recorded.
+fn read_stale_marker(path: &Path) -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut fields = raw.split_whitespace().map(str::parse::<u64>);
+    Some((fields.next()?.ok()?, fields.next()?.ok()?))
+}
+
+/// Advance the stale episode at `now_ms`: returns the new marker and whether the stale state
+/// has lasted the settle window.
+///
+/// A missing, future-dated (clock moved backward) or too-old marker starts a new episode.
+fn stale_episode_step(previous: Option<(u64, u64)>, now_ms: u64) -> ((u64, u64), bool) {
+    let gap_ms = u64::try_from(EQMAC_STALE_EPISODE_GAP.as_millis()).unwrap_or(u64::MAX);
+    let window_ms = u64::try_from(EQMAC_STALE_SETTLE.as_millis()).unwrap_or(u64::MAX);
+    let since = match previous {
+        Some((since, last)) if since <= last && last <= now_ms && now_ms - last <= gap_ms => since,
+        _ => now_ms,
+    };
+    ((since, now_ms), now_ms - since >= window_ms)
+}
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Record a stale observation; true once the stale state has lasted the settle window.
+///
+/// Persisted in the state directory so one-shot CLI runs (`apply`, `picker`) see what the
+/// daemon has observed. Without a writable state directory it never reports.
+fn stale_persisted() -> bool {
+    let Some(path) = eqmac_stale_since_path() else {
+        return false;
+    };
+    let (marker, persisted) = stale_episode_step(read_stale_marker(&path), now_unix_millis());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{} {}\n", marker.0, marker.1));
+    persisted
+}
+
+/// eqMac is healthy again (or being restarted): end the stale episode for every observer.
+fn forget_stale() {
+    if let Some(path) = eqmac_stale_since_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
 ///
-/// Checks run in order: healthy again (another process recovered), cooldown, a settle wait
-/// for the virtual default to return on its own (display wake and DisplayPort renegotiation
-/// briefly drop it, and restarting then is unnecessary and audible), then the restart
-/// budget. The system queries are injected so every branch is unit-testable.
+/// Checks run in order: healthy again (another process recovered), cooldown, the restart
+/// budget, then a settle wait for the virtual default to return on its own (display wake and
+/// DisplayPort renegotiation briefly drop it, and restarting then is unnecessary and audible).
+///
+/// With the budget used up nothing would be restarted anyway, so that branch never blocks on
+/// the settle wait (this runs on every tick while holding the restart lock). It reports the
+/// suppression only once the stale state has lasted the settle window, so a brief drop does
+/// not log a misleading warning. The system queries are injected so every branch is
+/// unit-testable.
 fn recover_stale_eqmac(
     is_healthy: impl Fn() -> bool,
     cooldown_elapsed: impl Fn() -> bool,
     budget_exhausted: impl Fn() -> bool,
     settles_on_its_own: impl Fn() -> bool,
+    stale_persisted: impl Fn() -> bool,
+    forget_stale: impl Fn(),
     restart: impl FnOnce() -> Result<EqMacEnsureResult, RustyJackError>,
 ) -> Result<EqMacEnsureResult, RustyJackError> {
+    let already_running = || {
+        Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::AlreadyRunning,
+        })
+    };
     // Another process may have recovered while we waited for the lock.
-    if is_healthy() || !cooldown_elapsed() {
-        return Ok(EqMacEnsureResult {
-            action: EqMacEnsureAction::AlreadyRunning,
-        });
+    if is_healthy() {
+        forget_stale();
+        return already_running();
     }
-    // Settle first: a brief drop must neither restart eqMac nor report the budget as the
-    // reason no restart happened.
-    if settles_on_its_own() {
-        return Ok(EqMacEnsureResult {
-            action: EqMacEnsureAction::AlreadyRunning,
-        });
+    if !cooldown_elapsed() {
+        return already_running();
     }
     if budget_exhausted() {
-        return Ok(restart_suppressed_result());
+        return if stale_persisted() {
+            Ok(restart_suppressed_result())
+        } else {
+            already_running()
+        };
     }
+    if settles_on_its_own() {
+        forget_stale();
+        return already_running();
+    }
+    forget_stale();
     restart()
 }
 
@@ -1014,11 +1097,14 @@ mod tests {
         })
     }
 
+    /// Run the recovery decision with scripted answers; `persisted` is "stale for the settle
+    /// window". Closures that must not run for a branch panic if they do.
     fn recover_action(
         healthy: bool,
         cooled_down: bool,
         exhausted: bool,
         settles: bool,
+        persisted: bool,
     ) -> EqMacEnsureAction {
         with_state_dir(|| {
             recover_stale_eqmac(
@@ -1026,6 +1112,8 @@ mod tests {
                 || cooled_down,
                 || exhausted,
                 || settles,
+                || persisted,
+                || {},
                 restart_ok,
             )
             .unwrap()
@@ -1036,7 +1124,7 @@ mod tests {
     #[test]
     fn test_recover_stale_restarts_when_stale_cooled_down_and_in_budget() {
         assert_eq!(
-            recover_action(false, true, false, false),
+            recover_action(false, true, false, false, false),
             EqMacEnsureAction::Restarted
         );
     }
@@ -1044,11 +1132,11 @@ mod tests {
     #[test]
     fn test_recover_stale_skips_when_already_healthy_or_cooling_down() {
         assert_eq!(
-            recover_action(true, true, false, false),
+            recover_action(true, true, false, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
         assert_eq!(
-            recover_action(false, false, false, false),
+            recover_action(false, false, false, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
     }
@@ -1056,40 +1144,93 @@ mod tests {
     #[test]
     fn test_recover_stale_skips_restart_when_the_virtual_default_settles_on_its_own() {
         assert_eq!(
-            recover_action(false, true, false, true),
+            recover_action(false, true, false, true, false),
             EqMacEnsureAction::AlreadyRunning
         );
     }
 
     #[test]
-    fn test_recover_stale_settling_wins_over_an_exhausted_budget() {
-        // A brief drop with the budget used up must not log a suppression warning.
+    fn test_recover_stale_exhausted_budget_is_quiet_until_staleness_persists() {
+        // A brief drop with the budget used up: no restart and no suppression warning.
         assert_eq!(
-            recover_action(false, true, true, true),
+            recover_action(false, true, true, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
-    }
-
-    #[test]
-    fn test_recover_stale_suppresses_restart_when_budget_exhausted() {
+        // Still stale after the settle window: report the suppression.
         assert_eq!(
-            recover_action(false, true, true, false),
+            recover_action(false, true, true, false, true),
             EqMacEnsureAction::RestartSuppressed
         );
     }
 
     #[test]
-    fn test_recover_stale_never_calls_restart_when_suppressed() {
+    fn test_recover_stale_with_an_exhausted_budget_never_waits_or_restarts() {
         let result = with_state_dir(|| {
             recover_stale_eqmac(
                 || false,
                 || true,
                 || true,
-                || false,
+                || panic!("the settle wait must not run when the budget is exhausted"),
+                || true,
+                || {},
                 || panic!("restart must not run when the budget is exhausted"),
             )
         });
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap().action, EqMacEnsureAction::RestartSuppressed);
+    }
+
+    #[test]
+    fn test_stale_episode_persists_after_the_settle_window() {
+        let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+        let (marker, persisted) = stale_episode_step(None, 1_000_000);
+        assert!(!persisted);
+        assert_eq!(marker, (1_000_000, 1_000_000));
+        let (marker, persisted) = stale_episode_step(Some(marker), 1_000_000 + settle - 1);
+        assert!(!persisted);
+        let (_, persisted) = stale_episode_step(Some(marker), 1_000_000 + settle);
+        assert!(persisted);
+    }
+
+    #[test]
+    fn test_stale_episode_persists_with_a_slow_poll_interval() {
+        // Ticks two minutes apart (a large poll_interval_ms) still form one episode.
+        let tick = 120_000;
+        let (marker, persisted) = stale_episode_step(None, 5_000_000);
+        assert!(!persisted);
+        let (marker, persisted) = stale_episode_step(Some(marker), 5_000_000 + tick);
+        assert!(persisted);
+        assert_eq!(marker.0, 5_000_000);
+    }
+
+    #[test]
+    fn test_stale_episode_restarts_after_a_gap_or_a_clock_correction() {
+        let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+        let gap = EQMAC_STALE_EPISODE_GAP.as_millis() as u64;
+        let now = 10_000_000;
+        // Last seen long ago (healthy in between, or the observer died): a new episode.
+        let (marker, persisted) = stale_episode_step(Some((now - 5 * gap, now - 2 * gap)), now);
+        assert!(!persisted);
+        assert_eq!(marker, (now, now));
+        // A marker dated in the future (clock moved backward) is not trusted.
+        let (marker, persisted) = stale_episode_step(Some((now + settle, now + settle)), now);
+        assert!(!persisted);
+        assert_eq!(marker, (now, now));
+    }
+
+    #[test]
+    fn test_stale_marker_is_shared_through_the_state_dir_and_cleared() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // First observation in a fresh process: quiet, and recorded.
+            assert!(!stale_persisted());
+            assert!(read_stale_marker(&path).is_some());
+            // The daemon saw it stale for at least the settle window: a CLI run reports.
+            let now = now_unix_millis();
+            std::fs::write(&path, format!("{} {}\n", now - 10_000, now - 1_000)).unwrap();
+            assert!(stale_persisted());
+            forget_stale();
+            assert!(!path.exists());
+        });
     }
 
     #[test]
