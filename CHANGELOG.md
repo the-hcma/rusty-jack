@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.15.0](https://github.com/the-hcma/rusty-jack/compare/rusty-jack-v0.14.0...rusty-jack-v0.15.0) (2026-12-12)
+
+
+### Features
+
+* **doctor:** warn when eqMac is being restarted repeatedly ([#297](https://github.com/the-hcma/rusty-jack/issues/297)) ([43ee694](https://github.com/the-hcma/rusty-jack/commit/43ee69438e85fc8fefdb6b752dc742b86a20c8d0))
+
+
+### Bug Fixes
+
+* **eqmac:** cap automatic eqMac restarts at 3 per rolling hour ([#295](https://github.com/the-hcma/rusty-jack/issues/295)) ([ca3fa1b](https://github.com/the-hcma/rusty-jack/commit/ca3fa1b7db54078cde62c1314fa756d28d9a7215))
+* **eqmac:** do not block ticks on the settle wait once the restart budget is used up ([#301](https://github.com/the-hcma/rusty-jack/issues/301)) ([61ca295](https://github.com/the-hcma/rusty-jack/commit/61ca295e09125efbc5174f2b78575f2a06890fb4))
+* **eqmac:** wait for the virtual default to settle and log restart diagnostics ([#296](https://github.com/the-hcma/rusty-jack/issues/296)) ([476f8d3](https://github.com/the-hcma/rusty-jack/commit/476f8d326ae15072749bd2cde051bea89118c432))
+* **test:** remove env var race in picker native driver notes tests ([#300](https://github.com/the-hcma/rusty-jack/issues/300)) ([1a9edb3](https://github.com/the-hcma/rusty-jack/commit/1a9edb392aca85018223e50be69d8ccc32d24802))
+
 ## [0.14.0](https://github.com/the-hcma/rusty-jack/compare/rusty-jack-v0.13.1...rusty-jack-v0.14.0) (2026-11-23)
 
 
