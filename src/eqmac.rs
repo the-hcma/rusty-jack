@@ -342,10 +342,10 @@ pub fn restart_eqmac_for_target(
 
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
 ///
-/// Checks run in order: healthy again (another process recovered), cooldown, restart
-/// budget, then a settle wait for the virtual default to return on its own (display wake
-/// and DisplayPort renegotiation briefly drop it, and restarting then is unnecessary and
-/// audible). The system queries are injected so every branch is unit-testable.
+/// Checks run in order: healthy again (another process recovered), cooldown, a settle wait
+/// for the virtual default to return on its own (display wake and DisplayPort renegotiation
+/// briefly drop it, and restarting then is unnecessary and audible), then the restart
+/// budget. The system queries are injected so every branch is unit-testable.
 fn recover_stale_eqmac(
     is_healthy: impl Fn() -> bool,
     cooldown_elapsed: impl Fn() -> bool,
@@ -359,13 +359,15 @@ fn recover_stale_eqmac(
             action: EqMacEnsureAction::AlreadyRunning,
         });
     }
-    if budget_exhausted() {
-        return Ok(restart_suppressed_result());
-    }
+    // Settle first: a brief drop must neither restart eqMac nor report the budget as the
+    // reason no restart happened.
     if settles_on_its_own() {
         return Ok(EqMacEnsureResult {
             action: EqMacEnsureAction::AlreadyRunning,
         });
+    }
+    if budget_exhausted() {
+        return Ok(restart_suppressed_result());
     }
     restart()
 }
@@ -1051,6 +1053,15 @@ mod tests {
     fn test_recover_stale_skips_restart_when_the_virtual_default_settles_on_its_own() {
         assert_eq!(
             recover_action(false, true, false, true),
+            EqMacEnsureAction::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_settling_wins_over_an_exhausted_budget() {
+        // A brief drop with the budget used up must not log a suppression warning.
+        assert_eq!(
+            recover_action(false, true, true, true),
             EqMacEnsureAction::AlreadyRunning
         );
     }
