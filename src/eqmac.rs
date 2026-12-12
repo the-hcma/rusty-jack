@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,12 +19,24 @@ pub const EQMAC_EMBEDDED_DRIVER_PATH: &str =
 pub const EQMAC_HAL_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/eqMac.driver";
 /// Minimum time between automatic eqMac restarts (unlock, scheduled health checks, startup).
 pub const EQMAC_RESTART_COOLDOWN: Duration = Duration::from_secs(60);
+/// Rolling window over which automatic eqMac restarts are budgeted.
+pub const EQMAC_RESTART_WINDOW: Duration = Duration::from_secs(3600);
+/// Maximum automatic eqMac restarts inside [`EQMAC_RESTART_WINDOW`].
+///
+/// A restart tears down eqMac's virtual device and can be audible, so a persistent
+/// "virtual default missing" condition must not restart it forever.
+pub const EQMAC_RESTART_MAX_PER_WINDOW: usize = 3;
 const EQMAC_STARTUP_WAIT: Duration = Duration::from_millis(1500);
 const EQMAC_STARTUP_POLL: Duration = Duration::from_millis(100);
 const EQMAC_DRIVER_BACKUP_DIR_NAME: &str = "driver-backups";
 const EQMAC_DRIVER_BACKUP_METADATA_NAME: &str = "eqMac.driver.json";
 const EQMAC_LAST_RESTART_FILE_NAME: &str = "eqmac-last-restart";
+const EQMAC_RESTART_HISTORY_FILE_NAME: &str = "eqmac-restart-history";
 const ENV_STATE_DIR: &str = "RUSTY_JACK_STATE_DIR";
+
+/// Set once the "restarts suppressed" warning was reported, so a long-lived daemon
+/// logs it once per suppression episode instead of on every tick.
+static RESTART_SUPPRESSION_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether eqMac is present on the system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,6 +58,10 @@ pub enum EqMacEnsureAction {
     Launched,
     /// eqMac was restarted to recover a stale route.
     Restarted,
+    /// eqMac is stale but the restart budget is exhausted; no restart was attempted.
+    ///
+    /// Reported once per suppression episode; later ticks report `AlreadyRunning`.
+    RestartSuppressed,
     /// HDMI-class route but eqMac is not installed.
     NotInstalled,
 }
@@ -275,6 +292,9 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
                     action: EqMacEnsureAction::AlreadyRunning,
                 });
             }
+            if eqmac_restart_budget_exhausted() {
+                return Ok(restart_suppressed_result());
+            }
             restart_eqmac_app()
         });
     }
@@ -313,7 +333,12 @@ pub fn restart_eqmac_for_target(
         });
     }
 
-    with_eqmac_restart_lock(|_lock| restart_eqmac_app())
+    with_eqmac_restart_lock(|_lock| {
+        if eqmac_restart_budget_exhausted() {
+            return Ok(restart_suppressed_result());
+        }
+        restart_eqmac_app()
+    })
 }
 
 /// Human-readable lines for stderr after ensuring eqMac.
@@ -330,6 +355,10 @@ pub fn format_ensure_messages(result: EqMacEnsureResult) -> Vec<String> {
                     .into(),
             ]
         }
+        EqMacEnsureAction::RestartSuppressed => vec![format!(
+            "warning: eqMac restarts suppressed: {EQMAC_RESTART_MAX_PER_WINDOW} restarts in the last {} minutes did not restore the virtual default output. Not restarting again until the window passes; check that the display output is stable (rusty-jack doctor).",
+            EQMAC_RESTART_WINDOW.as_secs() / 60
+        )],
         EqMacEnsureAction::NotInstalled => vec![],
     }
 }
@@ -371,6 +400,53 @@ fn eqmac_restart_cooldown_elapsed() -> bool {
     match SystemTime::now().duration_since(at) {
         Ok(elapsed) => elapsed >= EQMAC_RESTART_COOLDOWN,
         Err(_) => true,
+    }
+}
+
+fn eqmac_restart_history_path() -> Option<PathBuf> {
+    eqmac_state_dir().map(|dir| dir.join(EQMAC_RESTART_HISTORY_FILE_NAME))
+}
+
+/// Unix timestamps (seconds) of recent automatic restarts; unreadable state counts as none.
+fn read_eqmac_restart_history() -> Vec<u64> {
+    let Some(path) = eqmac_restart_history_path() else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .map(|raw| raw.lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Restarts at or after `now - window`.
+fn restarts_within_window(history: &[u64], now: u64, window: Duration) -> Vec<u64> {
+    let cutoff = now.saturating_sub(window.as_secs());
+    history.iter().copied().filter(|at| *at >= cutoff).collect()
+}
+
+fn restart_budget_exhausted_for(history: &[u64], now: u64) -> bool {
+    restarts_within_window(history, now, EQMAC_RESTART_WINDOW).len() >= EQMAC_RESTART_MAX_PER_WINDOW
+}
+
+fn eqmac_restart_budget_exhausted() -> bool {
+    restart_budget_exhausted_for(&read_eqmac_restart_history(), now_unix_secs())
+}
+
+/// First call per suppression episode reports `RestartSuppressed`; later calls stay quiet.
+fn restart_suppressed_result() -> EqMacEnsureResult {
+    let already_reported = RESTART_SUPPRESSION_REPORTED.swap(true, Ordering::Relaxed);
+    EqMacEnsureResult {
+        action: if already_reported {
+            EqMacEnsureAction::AlreadyRunning
+        } else {
+            EqMacEnsureAction::RestartSuppressed
+        },
     }
 }
 
@@ -416,11 +492,17 @@ fn record_eqmac_restart() {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let secs = now_unix_secs();
     let _ = std::fs::write(path, format!("{secs}\n"));
+
+    if let Some(history_path) = eqmac_restart_history_path() {
+        let mut recent =
+            restarts_within_window(&read_eqmac_restart_history(), secs, EQMAC_RESTART_WINDOW);
+        recent.push(secs);
+        let body: String = recent.iter().map(|at| format!("{at}\n")).collect();
+        let _ = std::fs::write(history_path, body);
+    }
+    RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
 }
 
 fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
@@ -644,6 +726,61 @@ mod tests {
             std::fs::write(&path, format!("{old}\n")).unwrap();
             assert!(eqmac_restart_cooldown_elapsed());
         });
+    }
+
+    #[test]
+    fn test_restart_budget_allows_until_limit() {
+        let now = 100_000;
+        let history = [now - 10, now - 20];
+        assert!(!restart_budget_exhausted_for(&history, now));
+        let history = [now - 10, now - 20, now - 30];
+        assert!(restart_budget_exhausted_for(&history, now));
+    }
+
+    #[test]
+    fn test_restart_budget_ignores_restarts_outside_window() {
+        let now = 100_000;
+        let old = now - EQMAC_RESTART_WINDOW.as_secs() - 1;
+        let history = [old, old - 5, old - 10, now - 5];
+        assert!(!restart_budget_exhausted_for(&history, now));
+    }
+
+    #[test]
+    fn test_record_restart_persists_history_and_prunes_old_entries() {
+        with_state_dir(|| {
+            let history_path = eqmac_restart_history_path().expect("state dir set");
+            let now = now_unix_secs();
+            let old = now - EQMAC_RESTART_WINDOW.as_secs() - 60;
+            std::fs::write(&history_path, format!("{old}\n{}\n", now - 5)).unwrap();
+            record_eqmac_restart();
+            let history = read_eqmac_restart_history();
+            assert_eq!(history.len(), 2);
+            assert!(!history.contains(&old));
+        });
+    }
+
+    #[test]
+    fn test_restart_suppression_reported_once_per_episode() {
+        RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+        assert_eq!(
+            restart_suppressed_result().action,
+            EqMacEnsureAction::RestartSuppressed
+        );
+        assert_eq!(
+            restart_suppressed_result().action,
+            EqMacEnsureAction::AlreadyRunning
+        );
+        RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_format_ensure_restart_suppressed_is_a_warning() {
+        let lines = format_ensure_messages(EqMacEnsureResult {
+            action: EqMacEnsureAction::RestartSuppressed,
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("warning:"));
+        assert!(lines[0].contains("suppressed"));
     }
 
     fn with_state_dir<T>(f: impl FnOnce() -> T) -> T {
