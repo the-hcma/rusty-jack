@@ -621,10 +621,15 @@ fn restart_diagnostics(running: bool, history: &[u64], now: u64) -> String {
 }
 
 fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
+    // Default target (this module), not "daemon": the default `rusty_jack=info` filter drops
+    // the `daemon` target, which would hide these lines from foreground and `apply` runs.
     tracing::info!(
-        target: "daemon",
         "[eqmac] {}",
-        restart_diagnostics(eqmac_is_running(), &read_eqmac_restart_history(), now_unix_secs())
+        restart_diagnostics(
+            eqmac_is_running(),
+            &read_eqmac_restart_history(),
+            now_unix_secs()
+        )
     );
     if eqmac_is_running() {
         quit_eqmac_app();
