@@ -88,11 +88,11 @@ mod tests {
     use crate::coreaudio::mock::MockHal;
     use crate::output_device::OutputDevice;
     use crate::transport::TransportKind;
-    use std::sync::{Mutex, MutexGuard};
 
     fn with_state_dir<T>(f: impl FnOnce() -> T) -> T {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard: MutexGuard<'_, ()> = LOCK.lock().unwrap();
+        let _guard = crate::test_support::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(ENV_STATE_DIR, dir.path());
         let result = f();

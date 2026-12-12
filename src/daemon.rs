@@ -536,6 +536,7 @@ fn ensure_hdmi_displayport_volume_control_for_daemon_target(
         volume_control.action,
         HdmiDisplayPortVolumeControlEnsureAction::EqMacLaunched
             | HdmiDisplayPortVolumeControlEnsureAction::EqMacRestarted
+            | HdmiDisplayPortVolumeControlEnsureAction::EqMacRestartSuppressed
     ) || (reason == DaemonTickReason::Startup
         && matches!(
             volume_control.action,
@@ -580,6 +581,8 @@ fn recover_hdmi_displayport_volume_control_for_daemon_target(
         HdmiDisplayPortVolumeControlEnsureAction::EqMacRestarted
     );
     let should_log = recovered
+        || volume_control.action
+            == HdmiDisplayPortVolumeControlEnsureAction::EqMacRestartSuppressed
         || (ctx.reason == DaemonTickReason::Startup
             && matches!(
                 volume_control.action,

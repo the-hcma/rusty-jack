@@ -48,6 +48,8 @@ pub enum HdmiDisplayPortVolumeControlEnsureAction {
     EqMacLaunched,
     /// eqMac was restarted to recover a stale compatibility-fallback route.
     EqMacRestarted,
+    /// eqMac is stale but its restart budget is exhausted, so no restart was attempted.
+    EqMacRestartSuppressed,
     /// HDMI/DisplayPort route, but the Rusty Jack native driver is not installed.
     NativeDriverRecommended,
 }
@@ -190,6 +192,11 @@ pub fn format_ensure_messages(result: HdmiDisplayPortVolumeControlEnsureResult) 
                 "Restarted eqMac to restore HDMI/DisplayPort volume control (virtual default was missing)."
                     .into(),
             ]
+        }
+        HdmiDisplayPortVolumeControlEnsureAction::EqMacRestartSuppressed => {
+            eqmac::format_ensure_messages(eqmac::EqMacEnsureResult {
+                action: EqMacEnsureAction::RestartSuppressed,
+            })
         }
         HdmiDisplayPortVolumeControlEnsureAction::NativeDriverRecommended => {
             if native_driver_user_install_offered() {
@@ -406,6 +413,9 @@ fn map_eqmac_result(eqmac: eqmac::EqMacEnsureResult) -> HdmiDisplayPortVolumeCon
         }
         EqMacEnsureAction::Launched => HdmiDisplayPortVolumeControlEnsureAction::EqMacLaunched,
         EqMacEnsureAction::Restarted => HdmiDisplayPortVolumeControlEnsureAction::EqMacRestarted,
+        EqMacEnsureAction::RestartSuppressed => {
+            HdmiDisplayPortVolumeControlEnsureAction::EqMacRestartSuppressed
+        }
         EqMacEnsureAction::NotInstalled => {
             HdmiDisplayPortVolumeControlEnsureAction::NativeDriverRecommended
         }

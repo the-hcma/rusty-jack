@@ -33,6 +33,8 @@ pub mod setup;
 pub mod state;
 pub mod status;
 pub mod system_default;
+#[cfg(test)]
+mod test_support;
 pub mod transport;
 pub mod version;
 pub mod volume_memory;
