@@ -283,7 +283,9 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
     }
 
     if eqmac_is_running() {
-        if eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()) {
+        let healthy = || eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active());
+        if healthy() {
+            clear_stale_marker_under_lock(healthy);
             return Ok(EqMacEnsureResult {
                 action: EqMacEnsureAction::AlreadyRunning,
             });
@@ -295,6 +297,8 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
                 eqmac_restart_budget_exhausted,
                 // The virtual default often returns on its own once the display settles.
                 || wait_for_eqmac_virtual_default(EQMAC_STALE_SETTLE),
+                stale_persisted,
+                forget_stale,
                 restart_counted_against_budget,
             )
         });
@@ -340,35 +344,189 @@ pub fn restart_eqmac_for_target(
     with_eqmac_restart_lock(|_lock| restart_eqmac_app())
 }
 
+/// A gap this long between stale observations ends the episode, so a later drop starts a new
+/// settle window instead of reporting at once. A healthy observation already clears the marker;
+/// this only covers an observer that died mid-episode and clock corrections, so it is far
+/// longer than any sensible `poll_interval_ms` (a shorter gap would mean "never report" for a
+/// slow poll interval).
+const EQMAC_STALE_EPISODE_GAP: Duration = Duration::from_secs(600);
+const EQMAC_STALE_SINCE_FILE_NAME: &str = "eqmac-stale-since";
+
+fn eqmac_stale_since_path() -> Option<PathBuf> {
+    eqmac_state_dir().map(|dir| dir.join(EQMAC_STALE_SINCE_FILE_NAME))
+}
+
+/// `(first_seen_ms, last_seen_ms)` of the current stale episode, when one is recorded.
+fn read_stale_marker(path: &Path) -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut fields = raw.split_whitespace().map(str::parse::<u64>);
+    Some((fields.next()?.ok()?, fields.next()?.ok()?))
+}
+
+/// Advance the stale episode at `now_ms`: returns the new marker and whether the stale state
+/// has lasted the settle window.
+///
+/// A missing, future-dated (clock moved backward) or too-old marker starts a new episode.
+fn stale_episode_step(previous: Option<(u64, u64)>, now_ms: u64) -> ((u64, u64), bool) {
+    let gap_ms = u64::try_from(EQMAC_STALE_EPISODE_GAP.as_millis()).unwrap_or(u64::MAX);
+    let window_ms = u64::try_from(EQMAC_STALE_SETTLE.as_millis()).unwrap_or(u64::MAX);
+    let since = match previous {
+        Some((since, last)) if since <= last && last <= now_ms && now_ms - last <= gap_ms => since,
+        _ => now_ms,
+    };
+    ((since, now_ms), now_ms - since >= window_ms)
+}
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// This process's own copy of the stale episode: `(first_seen_ms, last_seen_ms, file_ok, had_file)`.
+///
+/// It is only a fallback for a marker that cannot be stored (for example a state directory
+/// that no longer accepts new files), so the daemon still reports a persistent stale state.
+/// When the last write succeeded, or the marker was published when the write failed, and the
+/// file is now gone, another process cleared it because eqMac was healthy, and this copy is
+/// ignored.
+type StaleMemory = Option<(u64, u64, bool, bool)>;
+
+static STALE_EPISODE_IN_MEMORY: std::sync::Mutex<StaleMemory> = std::sync::Mutex::new(None);
+
+/// Record a stale observation; true once the stale state has lasted the settle window.
+///
+/// Persisted in the state directory so one-shot CLI runs (`apply`, `picker`) see what the
+/// daemon has observed, with an in-process fallback when the marker cannot be stored. Without
+/// a state directory it never reports.
+fn stale_persisted() -> bool {
+    let Some(path) = eqmac_stale_since_path() else {
+        return false;
+    };
+    stale_persisted_at(&path, &STALE_EPISODE_IN_MEMORY, now_unix_millis())
+}
+
+fn stale_persisted_at(path: &Path, in_memory: &std::sync::Mutex<StaleMemory>, now_ms: u64) -> bool {
+    let mut memory = in_memory.lock().unwrap_or_else(|e| e.into_inner());
+    let file = read_stale_marker(path)
+        // A marker from the future (clock moved back) or with since > last is invalid: drop it
+        // so it cannot beat the in-memory copy.
+        .filter(|&(since, last)| since <= last && last <= now_ms);
+    let fallback = memory
+        .filter(|&(_, _, file_ok, had_file)| !file_ok && (file.is_some() || !had_file))
+        .map(|(since, last, _, _)| (since, last));
+    // A marker that is readable but no longer writable stays frozen, so when the last write
+    // failed the newer of the two wins; the file alone would age out and restart the episode.
+    let previous = match (file, fallback) {
+        (Some(file), Some(mine)) => Some(if mine.1 >= file.1 { mine } else { file }),
+        (file, mine) => file.or(mine),
+    };
+    let (marker, persisted) = stale_episode_step(previous, now_ms);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let had_file = file.is_some();
+    let file_ok = std::fs::write(path, format!("{} {}\n", marker.0, marker.1)).is_ok();
+    *memory = Some((marker.0, marker.1, file_ok, had_file));
+    persisted
+}
+
+fn forget_stale_in_memory() {
+    *STALE_EPISODE_IN_MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// eqMac is healthy again (or being restarted): end the stale episode for every observer.
+///
+/// Callers that do not already hold the restart lock must use
+/// [`clear_stale_marker_under_lock`], or a concurrent stale update could write the old marker
+/// back after this deletes it.
+fn forget_stale() {
+    forget_stale_in_memory();
+    if let Some(path) = eqmac_stale_since_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Clear the stale marker from the healthy fast path, serialized with stale updates.
+///
+/// The marker only exists during a stale episode, so the common case (no marker) is one
+/// existence check and never takes the lock. Health is re-checked under the lock: another
+/// process may have seen eqMac go stale again between the first check and the lock.
+fn clear_stale_marker_under_lock(is_healthy: impl Fn() -> bool) {
+    // This process saw eqMac healthy, which ends its own episode whatever the file says
+    // (including when the marker could never be written).
+    forget_stale_in_memory();
+    let Some(path) = eqmac_stale_since_path() else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let _ = with_eqmac_restart_lock(|_lock| {
+        if is_healthy() {
+            forget_stale();
+        }
+        Ok(())
+    });
+}
+
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
 ///
-/// Checks run in order: healthy again (another process recovered), cooldown, a settle wait
-/// for the virtual default to return on its own (display wake and DisplayPort renegotiation
-/// briefly drop it, and restarting then is unnecessary and audible), then the restart
-/// budget. The system queries are injected so every branch is unit-testable.
+/// Checks run in order: healthy again (another process recovered), cooldown, the restart
+/// budget, then a settle wait for the virtual default to return on its own (display wake and
+/// DisplayPort renegotiation briefly drop it, and restarting then is unnecessary and audible).
+///
+/// With the budget used up nothing would be restarted anyway, so that branch never blocks on
+/// the settle wait (this runs on every tick while holding the restart lock). It reports the
+/// suppression only once the stale state has lasted the settle window, so a brief drop does
+/// not log a misleading warning. The system queries are injected so every branch is
+/// unit-testable.
 fn recover_stale_eqmac(
     is_healthy: impl Fn() -> bool,
     cooldown_elapsed: impl Fn() -> bool,
     budget_exhausted: impl Fn() -> bool,
     settles_on_its_own: impl Fn() -> bool,
+    stale_persisted: impl Fn() -> bool,
+    forget_stale: impl Fn(),
     restart: impl FnOnce() -> Result<EqMacEnsureResult, RustyJackError>,
 ) -> Result<EqMacEnsureResult, RustyJackError> {
+    let already_running = || {
+        Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::AlreadyRunning,
+        })
+    };
     // Another process may have recovered while we waited for the lock.
-    if is_healthy() || !cooldown_elapsed() {
-        return Ok(EqMacEnsureResult {
-            action: EqMacEnsureAction::AlreadyRunning,
-        });
+    if is_healthy() {
+        forget_stale();
+        return already_running();
     }
-    // Settle first: a brief drop must neither restart eqMac nor report the budget as the
-    // reason no restart happened.
-    if settles_on_its_own() {
-        return Ok(EqMacEnsureResult {
-            action: EqMacEnsureAction::AlreadyRunning,
-        });
+    if !cooldown_elapsed() {
+        return already_running();
     }
     if budget_exhausted() {
-        return Ok(restart_suppressed_result());
+        let persisted = stale_persisted();
+        // A healthy observer that ran before the marker existed returned without taking the
+        // lock, so it could not clear an episode written just after it. Re-check now that the
+        // marker is visible to everyone.
+        if is_healthy() {
+            forget_stale();
+            return already_running();
+        }
+        return if persisted {
+            Ok(restart_suppressed_result())
+        } else {
+            already_running()
+        };
     }
+    if settles_on_its_own() {
+        forget_stale();
+        return already_running();
+    }
+    forget_stale();
     restart()
 }
 
@@ -935,10 +1093,14 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-            assert_eq!(
-                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
-                1
-            );
+            // Only look for leftover temp files: unrelated tests may write other files into the
+            // published state dir (for example pre-install-default.json) without this lock.
+            let leftover_temp_files = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .count();
+            assert_eq!(leftover_temp_files, 0);
             reserve_recovery_restart().unwrap();
             assert!(eqmac_restart_budget_exhausted());
         });
@@ -1021,11 +1183,14 @@ mod tests {
         })
     }
 
+    /// Run the recovery decision with scripted answers; `persisted` is "stale for the settle
+    /// window". Closures that must not run for a branch panic if they do.
     fn recover_action(
         healthy: bool,
         cooled_down: bool,
         exhausted: bool,
         settles: bool,
+        persisted: bool,
     ) -> EqMacEnsureAction {
         with_state_dir(|| {
             recover_stale_eqmac(
@@ -1033,6 +1198,8 @@ mod tests {
                 || cooled_down,
                 || exhausted,
                 || settles,
+                || persisted,
+                || {},
                 restart_ok,
             )
             .unwrap()
@@ -1043,7 +1210,7 @@ mod tests {
     #[test]
     fn test_recover_stale_restarts_when_stale_cooled_down_and_in_budget() {
         assert_eq!(
-            recover_action(false, true, false, false),
+            recover_action(false, true, false, false, false),
             EqMacEnsureAction::Restarted
         );
     }
@@ -1051,11 +1218,11 @@ mod tests {
     #[test]
     fn test_recover_stale_skips_when_already_healthy_or_cooling_down() {
         assert_eq!(
-            recover_action(true, true, false, false),
+            recover_action(true, true, false, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
         assert_eq!(
-            recover_action(false, false, false, false),
+            recover_action(false, false, false, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
     }
@@ -1063,40 +1230,250 @@ mod tests {
     #[test]
     fn test_recover_stale_skips_restart_when_the_virtual_default_settles_on_its_own() {
         assert_eq!(
-            recover_action(false, true, false, true),
+            recover_action(false, true, false, true, false),
             EqMacEnsureAction::AlreadyRunning
         );
     }
 
     #[test]
-    fn test_recover_stale_settling_wins_over_an_exhausted_budget() {
-        // A brief drop with the budget used up must not log a suppression warning.
+    fn test_recover_stale_exhausted_budget_is_quiet_until_staleness_persists() {
+        // A brief drop with the budget used up: no restart and no suppression warning.
         assert_eq!(
-            recover_action(false, true, true, true),
+            recover_action(false, true, true, false, false),
             EqMacEnsureAction::AlreadyRunning
         );
-    }
-
-    #[test]
-    fn test_recover_stale_suppresses_restart_when_budget_exhausted() {
+        // Still stale after the settle window: report the suppression.
         assert_eq!(
-            recover_action(false, true, true, false),
+            recover_action(false, true, true, false, true),
             EqMacEnsureAction::RestartSuppressed
         );
     }
 
     #[test]
-    fn test_recover_stale_never_calls_restart_when_suppressed() {
+    fn test_recover_stale_with_an_exhausted_budget_never_waits_or_restarts() {
         let result = with_state_dir(|| {
             recover_stale_eqmac(
                 || false,
                 || true,
                 || true,
-                || false,
+                || panic!("the settle wait must not run when the budget is exhausted"),
+                || true,
+                || {},
                 || panic!("restart must not run when the budget is exhausted"),
             )
         });
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap().action, EqMacEnsureAction::RestartSuppressed);
+    }
+
+    #[test]
+    fn test_stale_episode_persists_after_the_settle_window() {
+        let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+        let (marker, persisted) = stale_episode_step(None, 1_000_000);
+        assert!(!persisted);
+        assert_eq!(marker, (1_000_000, 1_000_000));
+        let (marker, persisted) = stale_episode_step(Some(marker), 1_000_000 + settle - 1);
+        assert!(!persisted);
+        let (_, persisted) = stale_episode_step(Some(marker), 1_000_000 + settle);
+        assert!(persisted);
+    }
+
+    #[test]
+    fn test_stale_episode_persists_with_a_slow_poll_interval() {
+        // Ticks two minutes apart (a large poll_interval_ms) still form one episode.
+        let tick = 120_000;
+        let (marker, persisted) = stale_episode_step(None, 5_000_000);
+        assert!(!persisted);
+        let (marker, persisted) = stale_episode_step(Some(marker), 5_000_000 + tick);
+        assert!(persisted);
+        assert_eq!(marker.0, 5_000_000);
+    }
+
+    #[test]
+    fn test_stale_episode_restarts_after_a_gap_or_a_clock_correction() {
+        let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+        let gap = EQMAC_STALE_EPISODE_GAP.as_millis() as u64;
+        let now = 10_000_000;
+        // Last seen long ago (healthy in between, or the observer died): a new episode.
+        let (marker, persisted) = stale_episode_step(Some((now - 5 * gap, now - 2 * gap)), now);
+        assert!(!persisted);
+        assert_eq!(marker, (now, now));
+        // A marker dated in the future (clock moved backward) is not trusted.
+        let (marker, persisted) = stale_episode_step(Some((now + settle, now + settle)), now);
+        assert!(!persisted);
+        assert_eq!(marker, (now, now));
+    }
+
+    #[test]
+    fn test_healthy_clears_the_stale_marker_only_when_still_healthy_under_the_lock() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // No marker: the common case never even evaluates health or takes the lock.
+            clear_stale_marker_under_lock(|| panic!("no marker, so nothing to re-check"));
+            assert!(!path.exists());
+            // Marker present but eqMac went stale again before the lock: keep it.
+            std::fs::write(&path, "1 1\n").unwrap();
+            clear_stale_marker_under_lock(|| false);
+            assert!(path.exists());
+            // Still healthy under the lock: clear it.
+            clear_stale_marker_under_lock(|| true);
+            assert!(!path.exists());
+        });
+    }
+
+    #[test]
+    fn test_stale_episode_still_persists_when_the_marker_cannot_be_written() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // A directory where the marker file belongs makes every write fail.
+            std::fs::create_dir_all(&path).unwrap();
+            let memory = std::sync::Mutex::new(None);
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            assert!(!stale_persisted_at(&path, &memory, 1_000_000));
+            assert!(stale_persisted_at(&path, &memory, 1_000_000 + settle));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_readable_but_unwritable_marker_does_not_freeze_the_episode() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            let gap = EQMAC_STALE_EPISODE_GAP.as_millis() as u64;
+            let now = 100_000_000;
+            // An old marker (older than the episode gap) that can be read but not rewritten.
+            std::fs::write(&path, format!("{} {}\n", now - 3 * gap, now - 2 * gap)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return; // privileged user: the permission bits do not block writes here
+            }
+            let memory = std::sync::Mutex::new(None);
+            assert!(!stale_persisted_at(&path, &memory, now));
+            // The frozen file alone would start a new episode again; the newer copy in memory
+            // keeps the real one going.
+            assert!(stale_persisted_at(&path, &memory, now + settle));
+        });
+    }
+
+    #[test]
+    fn test_a_marker_cleared_by_another_process_starts_a_new_episode() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let memory = std::sync::Mutex::new(None);
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            assert!(!stale_persisted_at(&path, &memory, 1_000_000));
+            assert!(path.exists());
+            // Another process saw eqMac healthy and deleted the shared marker.
+            std::fs::remove_file(&path).unwrap();
+            // A new drop is a new episode: the in-memory copy of the old one is ignored.
+            assert!(!stale_persisted_at(&path, &memory, 1_000_000 + settle));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_marker_deleted_after_a_failed_write_ends_the_in_memory_episode() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            let now = 100_000_000;
+            std::fs::write(&path, format!("{} {}\n", now - 10, now - 10)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return; // privileged user: the permission bits do not block writes here
+            }
+            let memory = std::sync::Mutex::new(None);
+            assert!(!stale_persisted_at(&path, &memory, now));
+            // Another process saw eqMac healthy and deleted the read-only marker.
+            std::fs::remove_file(&path).unwrap();
+            assert!(!stale_persisted_at(&path, &memory, now + settle));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_future_dated_unwritable_marker_does_not_beat_the_in_memory_episode() {
+        use std::os::unix::fs::PermissionsExt;
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            let now = 100_000_000;
+            // The clock moved back after this marker was written.
+            std::fs::write(&path, format!("{} {}\n", now + 5_000, now + 5_000)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return; // privileged user: the permission bits do not block writes here
+            }
+            let memory = std::sync::Mutex::new(None);
+            assert!(!stale_persisted_at(&path, &memory, now));
+            assert!(stale_persisted_at(&path, &memory, now + settle));
+        });
+    }
+
+    #[test]
+    fn test_a_healthy_observation_ends_the_in_memory_episode_even_without_a_marker() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // The marker can never be written, so only the in-memory copy tracks the episode.
+            std::fs::create_dir_all(&path).unwrap();
+            let settle = EQMAC_STALE_SETTLE.as_millis() as u64;
+            assert!(!stale_persisted_at(
+                &path,
+                &STALE_EPISODE_IN_MEMORY,
+                1_000_000
+            ));
+            // No marker file exists any more (the state dir accepts none), so only the in-memory
+            // copy can end the episode.
+            std::fs::remove_dir(&path).unwrap();
+            clear_stale_marker_under_lock(|| true);
+            // A new drop starts a fresh settle window instead of inheriting the old episode.
+            assert!(!stale_persisted_at(
+                &path,
+                &STALE_EPISODE_IN_MEMORY,
+                1_000_000 + settle
+            ));
+        });
+    }
+
+    #[test]
+    fn test_recover_stale_rechecks_health_after_writing_the_marker() {
+        let checks = std::cell::Cell::new(0);
+        let forgotten = std::cell::Cell::new(false);
+        // Stale on entry, but a healthy observer got in before the marker was visible.
+        let result = with_state_dir(|| {
+            recover_stale_eqmac(
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() > 1
+                },
+                || true,
+                || true,
+                || panic!("no settle wait with an exhausted budget"),
+                || true,
+                || forgotten.set(true),
+                || panic!("no restart"),
+            )
+        });
+        assert_eq!(result.unwrap().action, EqMacEnsureAction::AlreadyRunning);
+        assert!(forgotten.get());
+    }
+
+    #[test]
+    fn test_stale_marker_is_shared_through_the_state_dir_and_cleared() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // First observation in a fresh process: quiet, and recorded.
+            assert!(!stale_persisted());
+            assert!(read_stale_marker(&path).is_some());
+            // The daemon saw it stale for at least the settle window: a CLI run reports.
+            let now = now_unix_millis();
+            std::fs::write(&path, format!("{} {}\n", now - 10_000, now - 1_000)).unwrap();
+            assert!(stale_persisted());
+            forget_stale();
+            assert!(!path.exists());
+        });
     }
 
     #[test]
@@ -1115,6 +1492,9 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
         HISTORY_ERROR_REPORTED.store(false, Ordering::Relaxed);
+        *STALE_EPISODE_IN_MEMORY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(ENV_STATE_DIR, dir.path());
         let result = f();
