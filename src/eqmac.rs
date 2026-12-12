@@ -924,10 +924,14 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-            assert_eq!(
-                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
-                1
-            );
+            // Only look for leftover temp files: unrelated tests may write other files into the
+            // published state dir (for example pre-install-default.json) without this lock.
+            let leftover_temp_files = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .count();
+            assert_eq!(leftover_temp_files, 0);
             reserve_recovery_restart().unwrap();
             assert!(eqmac_restart_budget_exhausted());
         });
