@@ -283,8 +283,9 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
     }
 
     if eqmac_is_running() {
-        if eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()) {
-            forget_stale();
+        let healthy = || eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active());
+        if healthy() {
+            clear_stale_marker_under_lock(healthy);
             return Ok(EqMacEnsureResult {
                 action: EqMacEnsureAction::AlreadyRunning,
             });
@@ -401,10 +402,34 @@ fn stale_persisted() -> bool {
 }
 
 /// eqMac is healthy again (or being restarted): end the stale episode for every observer.
+///
+/// Callers that do not already hold the restart lock must use
+/// [`clear_stale_marker_under_lock`], or a concurrent stale update could write the old marker
+/// back after this deletes it.
 fn forget_stale() {
     if let Some(path) = eqmac_stale_since_path() {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Clear the stale marker from the healthy fast path, serialized with stale updates.
+///
+/// The marker only exists during a stale episode, so the common case (no marker) is one
+/// existence check and never takes the lock. Health is re-checked under the lock: another
+/// process may have seen eqMac go stale again between the first check and the lock.
+fn clear_stale_marker_under_lock(is_healthy: impl Fn() -> bool) {
+    let Some(path) = eqmac_stale_since_path() else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let _ = with_eqmac_restart_lock(|_lock| {
+        if is_healthy() {
+            forget_stale();
+        }
+        Ok(())
+    });
 }
 
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
@@ -1215,6 +1240,23 @@ mod tests {
         let (marker, persisted) = stale_episode_step(Some((now + settle, now + settle)), now);
         assert!(!persisted);
         assert_eq!(marker, (now, now));
+    }
+
+    #[test]
+    fn test_healthy_clears_the_stale_marker_only_when_still_healthy_under_the_lock() {
+        with_state_dir(|| {
+            let path = eqmac_stale_since_path().unwrap();
+            // No marker: the common case never even evaluates health or takes the lock.
+            clear_stale_marker_under_lock(|| panic!("no marker, so nothing to re-check"));
+            assert!(!path.exists());
+            // Marker present but eqMac went stale again before the lock: keep it.
+            std::fs::write(&path, "1 1\n").unwrap();
+            clear_stale_marker_under_lock(|| false);
+            assert!(path.exists());
+            // Still healthy under the lock: clear it.
+            clear_stale_marker_under_lock(|| true);
+            assert!(!path.exists());
+        });
     }
 
     #[test]
