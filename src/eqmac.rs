@@ -479,6 +479,17 @@ fn restart_budget_exhausted_for(history: &[u64], now: u64) -> bool {
     restarts_within_window(history, now, EQMAC_RESTART_WINDOW).len() >= EQMAC_RESTART_MAX_PER_WINDOW
 }
 
+/// Automatic eqMac restarts recorded inside [`EQMAC_RESTART_WINDOW`] (for `doctor`).
+#[must_use]
+pub fn eqmac_restarts_in_window() -> usize {
+    restarts_within_window(
+        &read_eqmac_restart_history(),
+        now_unix_secs(),
+        EQMAC_RESTART_WINDOW,
+    )
+    .len()
+}
+
 fn eqmac_restart_budget_exhausted() -> bool {
     restart_budget_exhausted_for(&read_eqmac_restart_history(), now_unix_secs())
 }
