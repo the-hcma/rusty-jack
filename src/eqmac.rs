@@ -5,9 +5,9 @@ use crate::output_device::OutputDevice;
 use crate::RustyJackError;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +38,7 @@ const ENV_STATE_DIR: &str = "RUSTY_JACK_STATE_DIR";
 /// logs it once per suppression episode instead of on every tick.
 static RESTART_SUPPRESSION_REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Same, for a restart history that cannot be written.
+/// Same, for a restart history that cannot be read or written.
 static HISTORY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether eqMac is present on the system.
@@ -426,9 +426,15 @@ fn read_eqmac_restart_history() -> Vec<u64> {
     let Some(path) = eqmac_restart_history_path() else {
         return Vec::new();
     };
-    std::fs::read_to_string(path)
-        .map(|raw| raw.lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default()
+    read_restart_history(&path).unwrap_or_default()
+}
+
+fn read_restart_history(path: &Path) -> std::io::Result<Vec<u64>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(raw.lines().filter_map(|l| l.trim().parse().ok()).collect()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -520,7 +526,7 @@ fn record_eqmac_restart() {
 
 /// Reserve one recovery restart in the persisted budget before restarting.
 ///
-/// Fails when the history cannot be written, so a broken state directory stops counted
+/// Fails when the history cannot be read or written, so a broken state directory stops counted
 /// restarts instead of silently disabling the limit. Startup restarts never call this.
 fn reserve_recovery_restart() -> std::io::Result<()> {
     let Some(path) = eqmac_restart_history_path() else {
@@ -534,10 +540,31 @@ fn reserve_recovery_restart() -> std::io::Result<()> {
     }
     let now = now_unix_secs();
     let mut recent =
-        restarts_within_window(&read_eqmac_restart_history(), now, EQMAC_RESTART_WINDOW);
+        restarts_within_window(&read_restart_history(&path)?, now, EQMAC_RESTART_WINDOW);
     recent.push(now);
     let body: String = recent.iter().map(|at| format!("{at}\n")).collect();
-    std::fs::write(path, body)
+    write_restart_history_atomically(&path, |file| file.write_all(body.as_bytes()))
+}
+
+fn write_restart_history_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let temp_path = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    let result = write(&mut file).and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp_path);
+    }
+    result
 }
 
 /// Restart for stale-virtual-default recovery, counted against the restart budget.
@@ -808,6 +835,53 @@ mod tests {
             let history = read_eqmac_restart_history();
             assert_eq!(history.len(), 2);
             assert!(!history.contains(&old));
+        });
+    }
+
+    #[test]
+    fn test_reserve_creates_missing_history() {
+        with_state_dir(|| {
+            reserve_recovery_restart().unwrap();
+            assert_eq!(read_eqmac_restart_history().len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_reserve_fails_when_history_cannot_be_read() {
+        with_state_dir(|| {
+            let path = eqmac_restart_history_path().unwrap();
+            std::fs::write(&path, [0xff]).unwrap();
+            assert_eq!(
+                reserve_recovery_restart().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                restart_counted_against_budget().unwrap().action,
+                EqMacEnsureAction::AlreadyRunning
+            );
+            assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+        });
+    }
+
+    #[test]
+    fn test_failed_history_write_preserves_previous_reservations() {
+        with_state_dir(|| {
+            let path = eqmac_restart_history_path().unwrap();
+            let now = now_unix_secs();
+            let original = format!("{}\n{}\n", now - 2, now - 1);
+            std::fs::write(&path, &original).unwrap();
+            let result = write_restart_history_atomically(&path, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated write failure"))
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(
+                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+                1
+            );
+            reserve_recovery_restart().unwrap();
+            assert!(eqmac_restart_budget_exhausted());
         });
     }
 
