@@ -33,7 +33,7 @@ Common issues when using Rusty Jack on macOS with HDMI/DP monitors, HDMI/Display
 **Fix:**
 
 1. Confirm with `rusty-jack status`: preferred HDMI/DP is active, eqMac is installed, and the **System default (virtual)** footer is **missing**.
-2. The daemon should auto-recover: on **idle→active** (unlock/activity), on **scheduled** polls while active, and on **`apply` / `picker`**, it restarts eqMac when the process is up but the virtual default is missing (60s cooldown, at most 3 restarts per rolling hour). If the daemon log shows `eqMac restarts suppressed`, restarts did not restore the virtual default and are paused; check that the display output is stable (cable, dock, display sleep) rather than restarting eqMac by hand repeatedly.
+2. The daemon should auto-recover: on **idle→active** (unlock/activity), on **scheduled** polls while active, and on **`apply` / `picker`**, it restarts eqMac when the process is up but the virtual default is missing (60s cooldown, at most 3 recovery restarts per rolling hour; the restart on daemon startup is not counted). If the daemon log shows `eqMac restarts suppressed`, three recovery restarts in the last hour did not keep the virtual default and further ones are paused; check that the display output is stable (cable, dock, display sleep) rather than restarting eqMac by hand repeatedly.
 3. After recovery, status should show `System default (virtual)` routing to your monitor, and `osascript -e 'get volume settings'` should report a numeric `output volume`.
 4. Manual workaround: quit and relaunch eqMac, then re-check status.
 

@@ -281,21 +281,12 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
             });
         }
         return with_eqmac_restart_lock(|_lock| {
-            // Another process may have recovered while we waited for the lock.
-            if eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()) {
-                return Ok(EqMacEnsureResult {
-                    action: EqMacEnsureAction::AlreadyRunning,
-                });
-            }
-            if !eqmac_restart_cooldown_elapsed() {
-                return Ok(EqMacEnsureResult {
-                    action: EqMacEnsureAction::AlreadyRunning,
-                });
-            }
-            if eqmac_restart_budget_exhausted() {
-                return Ok(restart_suppressed_result());
-            }
-            restart_eqmac_app()
+            recover_stale_eqmac(
+                || eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()),
+                eqmac_restart_cooldown_elapsed,
+                eqmac_restart_budget_exhausted,
+                || restart_eqmac_app(true),
+            )
         });
     }
 
@@ -333,12 +324,32 @@ pub fn restart_eqmac_for_target(
         });
     }
 
-    with_eqmac_restart_lock(|_lock| {
-        if eqmac_restart_budget_exhausted() {
-            return Ok(restart_suppressed_result());
-        }
-        restart_eqmac_app()
-    })
+    // Startup recovery restarts eqMac on purpose, even when it looks healthy (macOS wake can
+    // leave it running but silent). It is neither gated by nor counted against the recovery
+    // budget, which only exists to stop a stale-virtual-default restart loop.
+    with_eqmac_restart_lock(|_lock| restart_eqmac_app(false))
+}
+
+/// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
+///
+/// Checks run in order: healthy again (another process recovered), cooldown, restart
+/// budget. The system queries are injected so every branch is unit-testable.
+fn recover_stale_eqmac(
+    is_healthy: impl Fn() -> bool,
+    cooldown_elapsed: impl Fn() -> bool,
+    budget_exhausted: impl Fn() -> bool,
+    restart: impl FnOnce() -> Result<EqMacEnsureResult, RustyJackError>,
+) -> Result<EqMacEnsureResult, RustyJackError> {
+    // Another process may have recovered while we waited for the lock.
+    if is_healthy() || !cooldown_elapsed() {
+        return Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::AlreadyRunning,
+        });
+    }
+    if budget_exhausted() {
+        return Ok(restart_suppressed_result());
+    }
+    restart()
 }
 
 /// Human-readable lines for stderr after ensuring eqMac.
@@ -356,7 +367,7 @@ pub fn format_ensure_messages(result: EqMacEnsureResult) -> Vec<String> {
             ]
         }
         EqMacEnsureAction::RestartSuppressed => vec![format!(
-            "warning: eqMac restarts suppressed: {EQMAC_RESTART_MAX_PER_WINDOW} restarts in the last {} minutes did not restore the virtual default output. Not restarting again until the window passes; check that the display output is stable (rusty-jack doctor).",
+            "warning: eqMac restarts suppressed: {EQMAC_RESTART_MAX_PER_WINDOW} automatic recovery restarts in the last {} minutes did not keep the virtual default output. Not restarting again until the window passes; check that the display output is stable (rusty-jack doctor).",
             EQMAC_RESTART_WINDOW.as_secs() / 60
         )],
         EqMacEnsureAction::NotInstalled => vec![],
@@ -485,7 +496,8 @@ fn quit_eqmac_app() {
         .output();
 }
 
-fn record_eqmac_restart() {
+/// Record a restart for the cooldown, and for the recovery budget when `count_toward_budget`.
+fn record_eqmac_restart(count_toward_budget: bool) {
     let Some(path) = eqmac_last_restart_path() else {
         return;
     };
@@ -495,6 +507,9 @@ fn record_eqmac_restart() {
     let secs = now_unix_secs();
     let _ = std::fs::write(path, format!("{secs}\n"));
 
+    if !count_toward_budget {
+        return;
+    }
     if let Some(history_path) = eqmac_restart_history_path() {
         let mut recent =
             restarts_within_window(&read_eqmac_restart_history(), secs, EQMAC_RESTART_WINDOW);
@@ -505,7 +520,7 @@ fn record_eqmac_restart() {
     RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
 }
 
-fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
+fn restart_eqmac_app(count_toward_budget: bool) -> Result<EqMacEnsureResult, RustyJackError> {
     if eqmac_is_running() {
         quit_eqmac_app();
         let _ = wait_for_eqmac_shutdown(EQMAC_STARTUP_WAIT);
@@ -517,7 +532,7 @@ fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
 
     match launch_eqmac_app()? {
         EqMacLaunchAction::Launched => {
-            record_eqmac_restart();
+            record_eqmac_restart(count_toward_budget);
             let _ = wait_for_eqmac_running(EQMAC_STARTUP_WAIT);
             let _ = wait_for_eqmac_virtual_default(EQMAC_STARTUP_WAIT);
             Ok(EqMacEnsureResult {
@@ -752,7 +767,7 @@ mod tests {
             let now = now_unix_secs();
             let old = now - EQMAC_RESTART_WINDOW.as_secs() - 60;
             std::fs::write(&history_path, format!("{old}\n{}\n", now - 5)).unwrap();
-            record_eqmac_restart();
+            record_eqmac_restart(true);
             let history = read_eqmac_restart_history();
             assert_eq!(history.len(), 2);
             assert!(!history.contains(&old));
@@ -761,16 +776,16 @@ mod tests {
 
     #[test]
     fn test_restart_suppression_reported_once_per_episode() {
-        RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
-        assert_eq!(
-            restart_suppressed_result().action,
-            EqMacEnsureAction::RestartSuppressed
-        );
-        assert_eq!(
-            restart_suppressed_result().action,
-            EqMacEnsureAction::AlreadyRunning
-        );
-        RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+        with_state_dir(|| {
+            assert_eq!(
+                restart_suppressed_result().action,
+                EqMacEnsureAction::RestartSuppressed
+            );
+            assert_eq!(
+                restart_suppressed_result().action,
+                EqMacEnsureAction::AlreadyRunning
+            );
+        });
     }
 
     #[test]
@@ -783,10 +798,78 @@ mod tests {
         assert!(lines[0].contains("suppressed"));
     }
 
+    #[test]
+    fn test_startup_restart_does_not_count_toward_budget() {
+        with_state_dir(|| {
+            record_eqmac_restart(false);
+            assert!(read_eqmac_restart_history().is_empty());
+            // The cooldown timestamp is still recorded.
+            assert!(!eqmac_restart_cooldown_elapsed());
+            record_eqmac_restart(true);
+            assert_eq!(read_eqmac_restart_history().len(), 1);
+        });
+    }
+
+    fn restart_ok() -> Result<EqMacEnsureResult, RustyJackError> {
+        Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::Restarted,
+        })
+    }
+
+    fn recover_action(healthy: bool, cooled_down: bool, exhausted: bool) -> EqMacEnsureAction {
+        with_state_dir(|| {
+            recover_stale_eqmac(|| healthy, || cooled_down, || exhausted, restart_ok)
+                .unwrap()
+                .action
+        })
+    }
+
+    #[test]
+    fn test_recover_stale_restarts_when_stale_cooled_down_and_in_budget() {
+        assert_eq!(
+            recover_action(false, true, false),
+            EqMacEnsureAction::Restarted
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_skips_when_already_healthy_or_cooling_down() {
+        assert_eq!(
+            recover_action(true, true, false),
+            EqMacEnsureAction::AlreadyRunning
+        );
+        assert_eq!(
+            recover_action(false, false, false),
+            EqMacEnsureAction::AlreadyRunning
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_suppresses_restart_when_budget_exhausted() {
+        assert_eq!(
+            recover_action(false, true, true),
+            EqMacEnsureAction::RestartSuppressed
+        );
+    }
+
+    #[test]
+    fn test_recover_stale_never_calls_restart_when_suppressed() {
+        let result = with_state_dir(|| {
+            recover_stale_eqmac(
+                || false,
+                || true,
+                || true,
+                || panic!("restart must not run when the budget is exhausted"),
+            )
+        });
+        assert!(result.is_ok());
+    }
+
     fn with_state_dir<T>(f: impl FnOnce() -> T) -> T {
         use std::sync::{Mutex, MutexGuard};
         static LOCK: Mutex<()> = Mutex::new(());
-        let _guard: MutexGuard<'_, ()> = LOCK.lock().unwrap();
+        let _guard: MutexGuard<'_, ()> = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(ENV_STATE_DIR, dir.path());
         let result = f();
