@@ -524,7 +524,10 @@ fn record_eqmac_restart() {
 /// restarts instead of silently disabling the limit. Startup restarts never call this.
 fn reserve_recovery_restart() -> std::io::Result<()> {
     let Some(path) = eqmac_restart_history_path() else {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no state directory (HOME is unset and RUSTY_JACK_STATE_DIR is not set)",
+        ));
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -542,7 +545,6 @@ fn restart_counted_against_budget() -> Result<EqMacEnsureResult, RustyJackError>
     if let Err(err) = reserve_recovery_restart() {
         if !HISTORY_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                target: "daemon",
                 "[eqmac] cannot record eqMac restart history ({err}); not restarting eqMac because the restart limit cannot be enforced"
             );
         }
@@ -822,6 +824,17 @@ mod tests {
     }
 
     #[test]
+    fn test_reserve_fails_closed_without_a_state_directory() {
+        // Holds the shared lock, so no other test sets the state dir while it is unset here.
+        let _guard = crate::test_support::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(ENV_STATE_DIR);
+        let err = reserve_recovery_restart().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn test_startup_restart_path_does_not_touch_budget_history() {
         with_state_dir(|| {
             record_eqmac_restart();
@@ -925,9 +938,9 @@ mod tests {
     }
 
     fn with_state_dir<T>(f: impl FnOnce() -> T) -> T {
-        use std::sync::{Mutex, MutexGuard};
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard: MutexGuard<'_, ()> = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::STATE_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
         HISTORY_ERROR_REPORTED.store(false, Ordering::Relaxed);
         let dir = tempfile::tempdir().unwrap();
