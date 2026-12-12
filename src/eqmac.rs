@@ -38,6 +38,9 @@ const ENV_STATE_DIR: &str = "RUSTY_JACK_STATE_DIR";
 /// logs it once per suppression episode instead of on every tick.
 static RESTART_SUPPRESSION_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Same, for a restart history that cannot be written.
+static HISTORY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+
 /// Whether eqMac is present on the system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,7 +288,7 @@ pub fn ensure_eqmac_running() -> Result<EqMacEnsureResult, RustyJackError> {
                 || eqmac_volume_control_is_healthy(true, eqmac_virtual_default_is_active()),
                 eqmac_restart_cooldown_elapsed,
                 eqmac_restart_budget_exhausted,
-                || restart_eqmac_app(true),
+                restart_counted_against_budget,
             )
         });
     }
@@ -327,7 +330,7 @@ pub fn restart_eqmac_for_target(
     // Startup recovery restarts eqMac on purpose, even when it looks healthy (macOS wake can
     // leave it running but silent). It is neither gated by nor counted against the recovery
     // budget, which only exists to stop a stale-virtual-default restart loop.
-    with_eqmac_restart_lock(|_lock| restart_eqmac_app(false))
+    with_eqmac_restart_lock(|_lock| restart_eqmac_app())
 }
 
 /// Restart a running-but-stale eqMac, unless a restart is unnecessary or not allowed.
@@ -435,10 +438,18 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Restarts at or after `now - window`.
+/// Restarts from `now - window` up to `now`.
+///
+/// Records dated after `now` come from a clock that later moved backward; keeping them would
+/// extend suppression beyond the window, so they are ignored (and dropped when history is
+/// rewritten). The cooldown treats future timestamps the same way.
 fn restarts_within_window(history: &[u64], now: u64, window: Duration) -> Vec<u64> {
     let cutoff = now.saturating_sub(window.as_secs());
-    history.iter().copied().filter(|at| *at >= cutoff).collect()
+    history
+        .iter()
+        .copied()
+        .filter(|at| (cutoff..=now).contains(at))
+        .collect()
 }
 
 fn restart_budget_exhausted_for(history: &[u64], now: u64) -> bool {
@@ -496,31 +507,55 @@ fn quit_eqmac_app() {
         .output();
 }
 
-/// Record a restart for the cooldown, and for the recovery budget when `count_toward_budget`.
-fn record_eqmac_restart(count_toward_budget: bool) {
+/// Record a restart time for the cooldown.
+fn record_eqmac_restart() {
     let Some(path) = eqmac_last_restart_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let secs = now_unix_secs();
-    let _ = std::fs::write(path, format!("{secs}\n"));
-
-    if !count_toward_budget {
-        return;
-    }
-    if let Some(history_path) = eqmac_restart_history_path() {
-        let mut recent =
-            restarts_within_window(&read_eqmac_restart_history(), secs, EQMAC_RESTART_WINDOW);
-        recent.push(secs);
-        let body: String = recent.iter().map(|at| format!("{at}\n")).collect();
-        let _ = std::fs::write(history_path, body);
-    }
-    RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+    let _ = std::fs::write(path, format!("{}\n", now_unix_secs()));
 }
 
-fn restart_eqmac_app(count_toward_budget: bool) -> Result<EqMacEnsureResult, RustyJackError> {
+/// Reserve one recovery restart in the persisted budget before restarting.
+///
+/// Fails when the history cannot be written, so a broken state directory stops counted
+/// restarts instead of silently disabling the limit. Startup restarts never call this.
+fn reserve_recovery_restart() -> std::io::Result<()> {
+    let Some(path) = eqmac_restart_history_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let now = now_unix_secs();
+    let mut recent =
+        restarts_within_window(&read_eqmac_restart_history(), now, EQMAC_RESTART_WINDOW);
+    recent.push(now);
+    let body: String = recent.iter().map(|at| format!("{at}\n")).collect();
+    std::fs::write(path, body)
+}
+
+/// Restart for stale-virtual-default recovery, counted against the restart budget.
+fn restart_counted_against_budget() -> Result<EqMacEnsureResult, RustyJackError> {
+    if let Err(err) = reserve_recovery_restart() {
+        if !HISTORY_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "daemon",
+                "[eqmac] cannot record eqMac restart history ({err}); not restarting eqMac because the restart limit cannot be enforced"
+            );
+        }
+        return Ok(EqMacEnsureResult {
+            action: EqMacEnsureAction::AlreadyRunning,
+        });
+    }
+    HISTORY_ERROR_REPORTED.store(false, Ordering::Relaxed);
+    RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+    restart_eqmac_app()
+}
+
+fn restart_eqmac_app() -> Result<EqMacEnsureResult, RustyJackError> {
     if eqmac_is_running() {
         quit_eqmac_app();
         let _ = wait_for_eqmac_shutdown(EQMAC_STARTUP_WAIT);
@@ -532,7 +567,7 @@ fn restart_eqmac_app(count_toward_budget: bool) -> Result<EqMacEnsureResult, Rus
 
     match launch_eqmac_app()? {
         EqMacLaunchAction::Launched => {
-            record_eqmac_restart(count_toward_budget);
+            record_eqmac_restart();
             let _ = wait_for_eqmac_running(EQMAC_STARTUP_WAIT);
             let _ = wait_for_eqmac_virtual_default(EQMAC_STARTUP_WAIT);
             Ok(EqMacEnsureResult {
@@ -761,17 +796,53 @@ mod tests {
     }
 
     #[test]
-    fn test_record_restart_persists_history_and_prunes_old_entries() {
+    fn test_reserve_persists_history_and_prunes_old_entries() {
         with_state_dir(|| {
             let history_path = eqmac_restart_history_path().expect("state dir set");
             let now = now_unix_secs();
             let old = now - EQMAC_RESTART_WINDOW.as_secs() - 60;
             std::fs::write(&history_path, format!("{old}\n{}\n", now - 5)).unwrap();
-            record_eqmac_restart(true);
+            reserve_recovery_restart().unwrap();
             let history = read_eqmac_restart_history();
             assert_eq!(history.len(), 2);
             assert!(!history.contains(&old));
         });
+    }
+
+    #[test]
+    fn test_reserve_fails_when_history_cannot_be_written() {
+        with_state_dir(|| {
+            // A directory where the history file belongs makes the write fail.
+            std::fs::create_dir_all(eqmac_restart_history_path().unwrap()).unwrap();
+            assert!(reserve_recovery_restart().is_err());
+            // The restart is refused (before touching eqMac) rather than left uncounted.
+            let result = restart_counted_against_budget().unwrap();
+            assert_eq!(result.action, EqMacEnsureAction::AlreadyRunning);
+        });
+    }
+
+    #[test]
+    fn test_startup_restart_path_does_not_touch_budget_history() {
+        with_state_dir(|| {
+            record_eqmac_restart();
+            assert!(read_eqmac_restart_history().is_empty());
+            // The cooldown timestamp is still recorded.
+            assert!(!eqmac_restart_cooldown_elapsed());
+        });
+    }
+
+    #[test]
+    fn test_future_dated_restarts_after_a_clock_correction_are_ignored() {
+        let now = 100_000;
+        let future = [now + 7_200, now + 7_260, now + 7_320];
+        assert!(!restart_budget_exhausted_for(&future, now));
+        // Valid records from the past hour are preserved.
+        let mixed = [now - 10, now - 20, now + 7_200, now + 7_260];
+        assert_eq!(
+            restarts_within_window(&mixed, now, EQMAC_RESTART_WINDOW),
+            vec![now - 10, now - 20]
+        );
+        assert!(!restart_budget_exhausted_for(&mixed, now));
     }
 
     #[test]
@@ -796,18 +867,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("warning:"));
         assert!(lines[0].contains("suppressed"));
-    }
-
-    #[test]
-    fn test_startup_restart_does_not_count_toward_budget() {
-        with_state_dir(|| {
-            record_eqmac_restart(false);
-            assert!(read_eqmac_restart_history().is_empty());
-            // The cooldown timestamp is still recorded.
-            assert!(!eqmac_restart_cooldown_elapsed());
-            record_eqmac_restart(true);
-            assert_eq!(read_eqmac_restart_history().len(), 1);
-        });
     }
 
     fn restart_ok() -> Result<EqMacEnsureResult, RustyJackError> {
@@ -870,6 +929,7 @@ mod tests {
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard: MutexGuard<'_, ()> = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RESTART_SUPPRESSION_REPORTED.store(false, Ordering::Relaxed);
+        HISTORY_ERROR_REPORTED.store(false, Ordering::Relaxed);
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var(ENV_STATE_DIR, dir.path());
         let result = f();
