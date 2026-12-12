@@ -6,6 +6,7 @@
 //! pure function of [`HealthInputs`] so every case is unit-testable without launchd or CoreAudio.
 
 use crate::doctor::{CheckState, DoctorCheck};
+use crate::eqmac::EQMAC_RESTART_MAX_PER_WINDOW;
 use crate::hdmi_displayport_volume_control::HdmiDisplayPortVolumeControlStatus;
 use crate::launchd::{daemon_process_running, DaemonPauseReason, DaemonStatus, DaemonVersionCheck};
 use crate::status::PolicyStatus;
@@ -32,6 +33,8 @@ pub struct HealthInputs<'a> {
     pub volume_needed: bool,
     pub eqmac_running: bool,
     pub eqmac_virtual_default: bool,
+    /// Automatic eqMac restarts in the last hour (a high count means a restart loop).
+    pub eqmac_restarts_last_hour: usize,
     /// `rusty-jack install` offers the native driver (off by default until a signed bundle ships).
     pub native_driver_offered: bool,
     /// Why CoreAudio could not be queried (HAL creation or enumeration failed), if it could not.
@@ -354,6 +357,18 @@ fn eqmac_check(inputs: &HealthInputs<'_>) -> DoctorCheck {
             Some("start eqMac (the daemon does this when it is running; see `rusty-jack resume`)"),
         );
     }
+    if inputs.eqmac_restarts_last_hour >= EQMAC_RESTART_MAX_PER_WINDOW {
+        return check(
+            ID,
+            LABEL,
+            CheckState::Warn,
+            format!(
+                "eqMac was restarted {} times in the last hour (limit {EQMAC_RESTART_MAX_PER_WINDOW}); further automatic restarts are paused, and each restart can be audible",
+                inputs.eqmac_restarts_last_hour
+            ),
+            Some("check that the display output is stable (cable, dock, display sleep); see the daemon log for `eqMac restart:` lines"),
+        );
+    }
     if !inputs.eqmac_virtual_default {
         return check(
             ID,
@@ -640,6 +655,7 @@ mod tests {
         volume_needed: bool,
         eqmac_running: bool,
         eqmac_virtual_default: bool,
+        eqmac_restarts_last_hour: usize,
         native_driver_offered: bool,
         audio_error: Option<String>,
     }
@@ -656,6 +672,7 @@ mod tests {
                 volume_needed: true,
                 eqmac_running: true,
                 eqmac_virtual_default: true,
+                eqmac_restarts_last_hour: 0,
                 native_driver_offered: false,
                 audio_error: None,
             }
@@ -672,6 +689,7 @@ mod tests {
                 volume_needed: self.volume_needed,
                 eqmac_running: self.eqmac_running,
                 eqmac_virtual_default: self.eqmac_virtual_default,
+                eqmac_restarts_last_hour: self.eqmac_restarts_last_hour,
                 native_driver_offered: self.native_driver_offered,
                 audio_error: self.audio_error.as_deref(),
                 log: &self.log,
@@ -812,6 +830,23 @@ mod tests {
             ..Fixture::healthy()
         };
         assert_eq!(f.state("eqmac_readiness"), CheckState::Warn);
+    }
+
+    #[test]
+    fn test_frequent_eqmac_restarts_warn_even_when_the_virtual_default_is_back() {
+        let f = Fixture {
+            eqmac_restarts_last_hour: EQMAC_RESTART_MAX_PER_WINDOW,
+            ..Fixture::healthy()
+        };
+        assert_eq!(f.state("eqmac_readiness"), CheckState::Warn);
+        let checks = f.checks();
+        let c = checks.iter().find(|c| c.id == "eqmac_readiness").unwrap();
+        assert!(c.detail.contains("restarted"), "{}", c.detail);
+        let below = Fixture {
+            eqmac_restarts_last_hour: EQMAC_RESTART_MAX_PER_WINDOW - 1,
+            ..Fixture::healthy()
+        };
+        assert_eq!(below.state("eqmac_readiness"), CheckState::Ok);
     }
 
     #[test]

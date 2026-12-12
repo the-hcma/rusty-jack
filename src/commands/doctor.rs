@@ -65,6 +65,7 @@ fn collect_health_checks(
         volume_needed,
         eqmac_running: crate::eqmac::eqmac_is_running(),
         eqmac_virtual_default: crate::eqmac::eqmac_virtual_default_is_active(),
+        eqmac_restarts_last_hour: crate::eqmac::eqmac_restarts_in_window(),
         native_driver_offered:
             crate::hdmi_displayport_volume_control::native_driver_user_install_offered(),
         audio_error: audio_error.as_deref(),
