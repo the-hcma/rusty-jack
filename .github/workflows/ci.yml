@@ -1,5 +1,5 @@
 # Rusty Jack is macOS-only (CoreAudio HAL). Build/test jobs must run on macOS runners.
-# The lightweight guard job may run on Linux because it only decides whether to skip Graphite staging PRs.
+# The lightweight guard job may run on Linux because it only sets the skip output the later jobs read.
 
 name: CI
 
@@ -9,11 +9,9 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, edited]
   merge_group:
 
-# Cancel in-progress reruns for the same trigger only. push and pull_request must
-# not share a group: cancel-in-progress would leave CANCELLED required checks on
-# the PR commit and block merge even when pull_request CI passed. pull_request
-# actions are also split (opened/synchronize vs edited) so review-bot description
-# patches do not cancel an in-flight test run for the same commit.
+# Cancel in-progress reruns for the same trigger only. pull_request actions are
+# split (opened/synchronize vs edited) so review-bot description patches do not
+# cancel an in-flight test run for the same commit.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}-${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}-${{ github.event.action || github.event_name }}
   cancel-in-progress: true
@@ -44,17 +42,7 @@ jobs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
       - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          # Skip merge-queue staging branches; Graphite validates the integrated state.
-          if [[ "${HEAD_REF}" == gtmq_merge_* ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-
           echo "skip=false" >> "$GITHUB_OUTPUT"
   test-macos:
     name: Test (macOS)
