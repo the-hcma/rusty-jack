@@ -1,5 +1,4 @@
 # Rusty Jack is macOS-only (CoreAudio HAL). Build/test jobs must run on macOS runners.
-# The lightweight guard job may run on Linux because it only decides whether to skip Graphite staging PRs.
 
 name: CI
 
@@ -9,11 +8,9 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, edited]
   merge_group:
 
-# Cancel in-progress reruns for the same trigger only. push and pull_request must
-# not share a group: cancel-in-progress would leave CANCELLED required checks on
-# the PR commit and block merge even when pull_request CI passed. pull_request
-# actions are also split (opened/synchronize vs edited) so review-bot description
-# patches do not cancel an in-flight test run for the same commit.
+# Cancel in-progress reruns for the same trigger only. pull_request actions are
+# split (opened/synchronize vs edited) so review-bot description patches do not
+# cancel an in-flight test run for the same commit.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}-${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}-${{ github.event.action || github.event_name }}
   cancel-in-progress: true
@@ -22,38 +19,26 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  guard:
+  signed-commits:
+    name: Signed commits
     permissions:
       contents: read
       pull-requests: read
-    name: Guard
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.check.outputs.skip }}
+    # Pinned image (never -latest) recognized natively by actionlint 1.7.12 without
+    # requiring a consumer .github/actionlint.yaml allowlist entry (#928).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.head_ref || github.ref_name }}
-        run: |
-          # Skip merge-queue staging branches; Graphite validates the integrated state.
-          if [[ "${HEAD_REF}" == gtmq_merge_* ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+      - uses: the-hcma/repository-helpers/actions/check-signed-commits@612748d0daee7517097fdbb5bee7b4a00643f49f
 
-
-          echo "skip=false" >> "$GITHUB_OUTPUT"
   test-macos:
     name: Test (macOS)
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
     # Pinned to macos-15 (never macos-latest); bump when GitHub announces retirement.
     # Runs both release target builds here so each CI / merge_group run needs only one
     # macOS runner instead of three competing for arm64 capacity.
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           # refs/pull/N/merge is deleted as soon as a PR merges; head.sha stays fetchable
@@ -90,8 +75,8 @@ jobs:
 
   build-release-aarch64:
     name: Build release (aarch64-apple-darwin)
-    needs: [guard, test-macos]
-    if: always() && needs.guard.outputs.skip != 'true'
+    needs: test-macos
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: verify consolidated macOS release build
@@ -103,8 +88,8 @@ jobs:
 
   build-release-x86_64:
     name: Build release (x86_64-apple-darwin)
-    needs: [guard, test-macos]
-    if: always() && needs.guard.outputs.skip != 'true'
+    needs: test-macos
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: verify consolidated macOS release build
@@ -115,12 +100,10 @@ jobs:
           fi
   secret-scan:
     name: Secret Scan
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
