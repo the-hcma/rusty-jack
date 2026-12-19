@@ -1,5 +1,4 @@
 # Rusty Jack is macOS-only (CoreAudio HAL). Build/test jobs must run on macOS runners.
-# The lightweight guard job may run on Linux because it only sets the skip output the later jobs read.
 
 name: CI
 
@@ -32,22 +31,8 @@ jobs:
     steps:
       - uses: the-hcma/repository-helpers/actions/check-signed-commits@612748d0daee7517097fdbb5bee7b4a00643f49f
 
-  guard:
-    permissions:
-      contents: read
-      pull-requests: read
-    name: Guard
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.check.outputs.skip }}
-    steps:
-      - id: check
-        run: |
-          echo "skip=false" >> "$GITHUB_OUTPUT"
   test-macos:
     name: Test (macOS)
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
     # Pinned to macos-15 (never macos-latest); bump when GitHub announces retirement.
     # Runs both release target builds here so each CI / merge_group run needs only one
     # macOS runner instead of three competing for arm64 capacity.
@@ -90,8 +75,8 @@ jobs:
 
   build-release-aarch64:
     name: Build release (aarch64-apple-darwin)
-    needs: [guard, test-macos]
-    if: always() && needs.guard.outputs.skip != 'true'
+    needs: test-macos
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: verify consolidated macOS release build
@@ -103,8 +88,8 @@ jobs:
 
   build-release-x86_64:
     name: Build release (x86_64-apple-darwin)
-    needs: [guard, test-macos]
-    if: always() && needs.guard.outputs.skip != 'true'
+    needs: test-macos
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: verify consolidated macOS release build
@@ -115,8 +100,6 @@ jobs:
           fi
   secret-scan:
     name: Secret Scan
-    needs: guard
-    if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
